@@ -1,0 +1,1458 @@
+#!/bin/bash
+#
+# aur-update: keep a folder of AUR package checkouts up to date. Every
+# change is put through a malware check before anything from it is run;
+# only then is the package built with makepkg and installed with pacman.
+#
+# Copyright (C) 2026 Colin Keenan
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+PROG=aur-update
+VERSION=1.0.0
+
+SYSTEM_CONF=/etc/aur-update.conf
+USER_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/aur-update/aur-update.conf"
+
+# Settings and their defaults. They are explained in /etc/aur-update.conf
+AUR_DIR="$HOME/aur"
+SIGN_KEY=""
+POST_RUN_HOOK=""
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED='\e[31m'
+    GREEN='\e[32m'
+    YELLOW='\e[33m'
+    BOLD='\e[1m'
+    RESET='\e[0m'
+else
+    RED='' GREEN='' YELLOW='' BOLD='' RESET=''
+fi
+
+die() {
+    echo -e "${RED}$PROG: $*${RESET}" >&2
+    exit 2
+}
+
+usage() {
+    cat <<EOF
+Usage: $PROG [options] [package...]
+
+Updates the AUR packages that have a checkout in your AUR folder (~/aur unless
+configured otherwise). For each one it fetches the new commits, runs a malware
+check on what changed, and only if that is clean, or you approve what it
+found, builds the package with makepkg and installs it with pacman.
+
+Without package names, every package in the AUR folder is handled. With names,
+only those are; a named package that has no checkout yet is cloned from the
+AUR, reviewed as a whole and installed.
+
+Options:
+  -d, --dir DIR   use DIR as the AUR folder, whatever the configuration says
+  -f, --force     rebuild and reinstall the named packages even if they look
+                  up to date (for example a -git package whose upstream moved
+                  on while its PKGBUILD stayed the same)
+  -h, --help      show this help
+  -V, --version   show the version
+
+Settings (the AUR folder, an optional key to sign the built packages with, an
+optional program to run afterwards) are read from
+  $SYSTEM_CONF
+  $USER_CONF
+in that order; the second is yours and wins.
+
+To stop updating a package, delete its folder from the AUR folder.
+
+The malware check is a set of heuristics over the package's build recipe. It
+cannot inspect the program a package downloads, and it is not a guarantee.
+EOF
+}
+
+###############################################
+# Command line
+###############################################
+opt_dir=""
+FORCE=0
+names=()
+
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -V|--version)
+            echo "$PROG $VERSION"
+            exit 0
+            ;;
+        -d|--dir)
+            (( $# >= 2 )) && [[ -n "$2" ]] || die "$1 needs a folder"
+            opt_dir="$2"
+            shift
+            ;;
+        --dir=?*)
+            opt_dir="${1#*=}"
+            ;;
+        -f|--force)
+            FORCE=1
+            ;;
+        --)
+            shift
+            names+=("$@")
+            break
+            ;;
+        -*)
+            die "unknown option $1 (see $PROG --help)"
+            ;;
+        *)
+            names+=("$1")
+            ;;
+    esac
+    shift
+done
+
+for name in "${names[@]}"; do
+    [[ "$name" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] ||
+        die "'$name' is not a package name"
+done
+if (( FORCE && ${#names[@]} == 0 )); then
+    die "--force needs the names of the packages to rebuild"
+fi
+
+if (( EUID == 0 )); then
+    die "run it as your normal user; makepkg refuses to build as root, and sudo is used where root is needed"
+fi
+
+###############################################
+# Configuration
+###############################################
+for conf in "$SYSTEM_CONF" "$USER_CONF"; do
+    [[ -r "$conf" ]] || continue
+    # shellcheck source=/dev/null
+    source "$conf" || die "could not read $conf"
+done
+[[ -n "$opt_dir" ]] && AUR_DIR="$opt_dir"
+[[ -n "$AUR_DIR" ]] || die "AUR_DIR is empty; check $USER_CONF"
+
+if [[ ! -d "$AUR_DIR" ]]; then
+    if (( ${#names[@]} > 0 )); then
+        mkdir -p -- "$AUR_DIR"
+    else
+        echo "The AUR folder $AUR_DIR does not exist yet."
+        echo "It is where $PROG keeps one git checkout per AUR package. Start with"
+        echo "  $PROG <package>..."
+        echo "or, if your checkouts live somewhere else, set AUR_DIR in"
+        echo "  $USER_CONF"
+        exit 2
+    fi
+fi
+
+# Keyring pacman uses to verify package signatures
+PACMAN_GPGDIR=$(pacman-conf GPGDir 2>/dev/null || true)
+PACMAN_GPGDIR="${PACMAN_GPGDIR:-/etc/pacman.d/gnupg}"
+
+cd -- "$AUR_DIR" || exit 2
+
+updated=()
+skipped=()
+failed=()
+declined=()   # flagged by the malware check and not approved
+warnings=()
+
+###############################################
+# Helper: is $1 one of the remaining arguments?
+###############################################
+is_in() {
+    local needle="$1" item
+    shift
+    for item in "$@"; do
+        [[ "$item" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+###############################################
+# Helper: get version from PKGBUILD
+# (same format as pacman -Q: [epoch:]pkgver-pkgrel)
+###############################################
+pkgbuild_version() {
+    bash -c "source \"$1\"; echo \"\${epoch:+\$epoch:}\${pkgver}-\${pkgrel}\""
+}
+
+###############################################
+# Helper: get installed version (empty if none)
+# When no package has the name of the directory
+# (a split package named differently from its
+# pkgbase), the first installed package that the
+# PKGBUILD builds is used instead.
+###############################################
+installed_version() {
+    local dir="$1" pkg="$2" name inst ver
+    local -a candidates=("$pkg")
+
+    if [[ -f "$dir/.SRCINFO" ]]; then
+        while IFS= read -r name; do
+            [[ "$name" == "$pkg" ]] || candidates+=("$name")
+        done < <(sed -n 's/^[[:space:]]*pkgname = //p' "$dir/.SRCINFO")
+    fi
+
+    for name in "${candidates[@]}"; do
+        # pacman -Q also answers for a package that merely provides the name
+        if read -r inst ver < <(pacman -Q -- "$name" 2>/dev/null) && [[ "$inst" == "$name" ]]; then
+            printf '%s\n' "$ver"
+            return 0
+        fi
+    done
+    return 0
+}
+
+###############################################
+# Helper: local file names of the sources the
+# current PKGBUILD refers to (one per line)
+###############################################
+source_files() {
+    local dir="$1" src
+
+    (cd "$dir" && makepkg --printsrcinfo) |
+    sed -nE 's/^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*//p' |
+    while IFS= read -r src; do
+        if [[ "$src" == *::* ]]; then
+            # "name::url" is saved as "name"
+            printf '%s\n' "${src%%::*}"
+        else
+            printf '%s\n' "${src##*/}"
+        fi
+    done
+}
+
+###############################################
+# Helper: remove previously built packages and
+# their signatures, but not sources that merely
+# look like packages (e.g. zoom's *.pkg.tar.xz)
+###############################################
+clean_old_packages() {
+    local dir="$1" f
+    local -a sources=()
+
+    mapfile -t sources < <(source_files "$dir")
+
+    for f in "$dir"/*.pkg.tar.*; do
+        [[ -f "$f" ]] || continue
+        is_in "${f##*/}" "${sources[@]}" && continue
+        rm -f -- "$f"
+    done
+}
+
+###############################################
+# Helper: package files makepkg just built
+# (one per line). Debug packages are left out;
+# for split packages, prefer the one named
+# after the directory.
+###############################################
+built_packages() {
+    local dir="$1" pkg="$2" f name
+    local -a all=() exact=()
+
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        name=$(bsdtar -xOqf "$f" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p')
+        [[ -n "$name" && "$name" != *-debug ]] || continue
+        all+=("$f")
+        if [[ "$name" == "$pkg" ]]; then
+            exact+=("$f")
+        fi
+    done < <(cd "$dir" && makepkg --packagelist)
+
+    if (( ${#exact[@]} > 0 )); then
+        printf '%s\n' "${exact[@]}"
+    elif (( ${#all[@]} > 0 )); then
+        printf '%s\n' "${all[@]}"
+    fi
+}
+
+###############################################
+# Helper: would pacman accept the signature of
+# this package file? (pacman needs the signing
+# key to be fully trusted in its own keyring)
+###############################################
+pacman_trusts() {
+    local pkgfile="$1" status
+
+    status=$(gpg --homedir "$PACMAN_GPGDIR" --no-permission-warning \
+                 --status-fd 1 --verify "$pkgfile.sig" "$pkgfile" 2>/dev/null) || true
+
+    grep -qE '^\[GNUPG:\] TRUST_(FULLY|ULTIMATE)' <<<"$status"
+}
+
+###############################################
+# Helper: force pacman's keyring to recompute
+# which keys it trusts. "pacman-key --updatedb"
+# is not enough: it skips the rebuild unless
+# gpg already has one scheduled.
+###############################################
+rebuild_pacman_trustdb() {
+    sudo gpg --homedir "$PACMAN_GPGDIR" --no-permission-warning \
+             --batch --yes --check-trustdb
+}
+
+###############################################
+# Helper: make pacman's keyring trust the key
+# that signed this package file. Needed once on
+# a new system, and again whenever the key
+# changes (e.g. its expiry date is extended).
+###############################################
+ensure_pacman_trust() {
+    local pkgfile="$1" fpr keyfile
+
+    pacman_trusts "$pkgfile" && return 0
+
+    # 1. The key may be fine but pacman's trust database out of date
+    echo -e "${RED}pacman does not trust the package signature — refreshing pacman's trust database${RESET}"
+    rebuild_pacman_trustdb || true
+    pacman_trusts "$pkgfile" && return 0
+
+    fpr=$(gpg --status-fd 1 --verify "$pkgfile.sig" "$pkgfile" 2>/dev/null |
+          awk '$2 == "VALIDSIG" { print $NF }') || true
+    if [[ -z "$fpr" ]]; then
+        echo -e "${RED}Could not determine which key signed $pkgfile${RESET}"
+        return 1
+    fi
+
+    # 2. pacman's copy of the key may be missing or outdated (expired)
+    echo -e "${RED}Still not trusted — copying current public key $fpr into pacman's keyring${RESET}"
+    keyfile=$(mktemp)
+    if gpg --export "$fpr" > "$keyfile" && [[ -s "$keyfile" ]]; then
+        sudo pacman-key --add "$keyfile" || true
+        rebuild_pacman_trustdb || true
+    fi
+    rm -f -- "$keyfile"
+    pacman_trusts "$pkgfile" && return 0
+
+    # 3. The key may never have been locally signed in pacman's keyring
+    echo -e "${RED}Still not trusted — locally signing key $fpr in pacman's keyring${RESET}"
+    sudo pacman-key --lsign-key "$fpr" || true
+    rebuild_pacman_trustdb || true
+    pacman_trusts "$pkgfile" && return 0
+
+    echo -e "${RED}pacman still does not trust key $fpr; check it with:${RESET}"
+    echo "  pacman-key --list-sigs $fpr"
+    return 1
+}
+
+###############################################
+# Helper: build + install package
+# Returns 0 only if the package was installed
+###############################################
+build_and_install() {
+    local dir="$1"
+    local pkg="$2"
+    local f
+    local -a pkgfiles=()
+
+    rm -rf "$dir/pkg" "$dir/src"
+    clean_old_packages "$dir"
+
+    if ! (cd "$dir" && makepkg -sf --noconfirm); then
+        echo -e "${RED}Build failed for $pkg${RESET}"
+        return 1
+    fi
+
+    prune_unused_files "$dir" || true
+
+    mapfile -t pkgfiles < <(built_packages "$dir" "$pkg")
+
+    if (( ${#pkgfiles[@]} == 0 )); then
+        echo -e "${RED}Build failed for $pkg (no package file produced)${RESET}"
+        return 1
+    fi
+
+    if [[ -n "$SIGN_KEY" ]]; then
+        for f in "${pkgfiles[@]}"; do
+            if ! gpg --yes --detach-sign --no-armor --local-user "$SIGN_KEY" "$f"; then
+                echo -e "${RED}Signing failed for $f (SIGN_KEY is $SIGN_KEY)${RESET}"
+                return 1
+            fi
+        done
+
+        if ! ensure_pacman_trust "${pkgfiles[0]}"; then
+            echo -e "${RED}Built $pkg but pacman will not accept its signature — not installed${RESET}"
+            return 1
+        fi
+    else
+        # A signature left over from an earlier, signed build of the same
+        # version would not match the new file, and pacman would refuse it
+        for f in "${pkgfiles[@]}"; do
+            rm -f -- "$f.sig"
+        done
+    fi
+
+    if ! sudo pacman -U --noconfirm "${pkgfiles[@]}"; then
+        echo -e "${RED}Built $pkg but pacman failed to install it${RESET}"
+        if [[ -z "$SIGN_KEY" && "$(pacman-conf LocalFileSigLevel 2>/dev/null || true)" == *PackageRequired* ]]; then
+            echo "pacman.conf requires local packages to be signed (LocalFileSigLevel)."
+            echo "Set SIGN_KEY in $USER_CONF to have $PROG sign what it builds."
+        fi
+        return 1
+    fi
+
+    return 0
+}
+
+###############################################
+# Helper: make sure the installed version
+# matches the PKGBUILD and record the result in
+# updated / skipped / failed.
+#   $3 = 1 → rebuild even if versions match
+###############################################
+update_if_needed() {
+    local dir="$1"
+    local pkg="$2"
+    local force="${3:-0}"
+    local PKGBUILD="$dir/PKGBUILD"
+
+    local srcver instver
+    if ! srcver=$(pkgbuild_version "$PKGBUILD") || [[ -z "$srcver" ]]; then
+        echo -e "${RED}Could not read version from $PKGBUILD${RESET}"
+        failed+=("$pkg")
+        return 0
+    fi
+    instver=$(installed_version "$dir" "$pkg") || true
+
+    if (( ! force )) && [[ -n "$instver" && "$instver" == "$srcver" ]]; then
+        skipped+=("$pkg")
+        return 0
+    fi
+
+    echo -e "${RED}Installing $pkg ($srcver)${RESET}"
+
+    if build_and_install "$dir" "$pkg"; then
+        updated+=("$pkg")
+    else
+        failed+=("$pkg")
+    fi
+    return 0
+}
+
+########################################################################
+# Malware check
+#
+# Before anything from a new AUR commit is executed (sourcing a PKGBUILD
+# already runs its code), the changes since the last approved commit are
+# scanned. If something looks suspicious it is shown with an explanation
+# and nothing is built until you approve it.
+#
+# Per-package state lives in the package's .git directory:
+#   aur-update-reviewed    last commit that passed / was approved
+#                          ("none" = freshly cloned, never reviewed)
+#   aur-update-maintainer  AUR maintainer at that time
+#
+# This is a set of heuristics over the build recipe. It cannot inspect
+# the upstream program a package downloads, and it is not a guarantee.
+########################################################################
+EMPTY_TREE=$(git hash-object -t tree /dev/null)
+
+SCAN_TMP=$(mktemp -d)
+trap 'rm -rf "$SCAN_TMP"' EXIT
+
+reviewed_file()   { echo "$1/.git/aur-update-reviewed"; }
+maintainer_file() { echo "$1/.git/aur-update-maintainer"; }
+
+# ---------------------------------------------------------------------
+# AUR metadata (maintainer, votes, age) for all packages, one request
+# ---------------------------------------------------------------------
+declare -A AUR_MAINT=() AUR_VOTES=() AUR_FIRST=()
+AUR_OK=0
+
+fetch_aur_metadata() {
+    local d name json base maint votes first
+    local -a args=()
+
+    command -v jq >/dev/null 2>&1 || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+
+    for d in "${targets[@]}"; do
+        [[ -d "$d" ]] || continue
+        args+=(--data-urlencode "arg[]=$d")
+        [[ -f "$d/.SRCINFO" ]] || continue
+        while IFS= read -r name; do
+            args+=(--data-urlencode "arg[]=$name")
+        done < <(sed -n 's/^pkgname = //p' "$d/.SRCINFO")
+    done
+    (( ${#args[@]} > 0 )) || return 0
+
+    # Sent as a POST: the names of many packages do not fit in a GET address
+    json=$(curl -sS --fail --max-time 20 "https://aur.archlinux.org/rpc/v5/info" \
+                "${args[@]}" 2>/dev/null) || return 0
+    jq -e '.type == "multiinfo"' >/dev/null 2>&1 <<<"$json" || return 0
+
+    while IFS=$'\t' read -r base maint votes first; do
+        [[ -n "$base" ]] || continue
+        AUR_MAINT[$base]="$maint"
+        AUR_VOTES[$base]="$votes"
+        AUR_FIRST[$base]="$first"
+    done < <(jq -r '.results[]
+                    | [.PackageBase, (.Maintainer // "(orphaned)"),
+                       (.NumVotes // 0), (.FirstSubmitted // 0)]
+                    | @tsv' <<<"$json")
+    AUR_OK=1
+}
+
+# ---------------------------------------------------------------------
+# Findings collected by a scan
+# ---------------------------------------------------------------------
+F_SEV=() F_TITLE=() F_WHY=() F_EVID=()
+NOTES=()
+
+add_finding() {
+    local sev="$1" title="$2" why="$3" evid="$4" i
+
+    for i in "${!F_TITLE[@]}"; do
+        if [[ "${F_TITLE[i]}" == "$title" ]]; then
+            F_EVID[i]+=$'\n'"$evid"
+            return 0
+        fi
+    done
+    F_SEV+=("$sev")
+    F_TITLE+=("$title")
+    F_WHY+=("$why")
+    F_EVID+=("$evid")
+}
+
+# ---------------------------------------------------------------------
+# Pattern rules, applied to every line a change adds.
+#   scope "recipe"  = PKGBUILD and .install files only
+#   scope "install" = .install files only
+#   scope "all"    = every scanned text file in the package repo
+# Regexes are extended (grep -E), case-insensitive.
+# ---------------------------------------------------------------------
+R_SEV=() R_SCOPE=() R_TITLE=() R_WHY=() R_RE=()
+rule() { R_SEV+=("$1"); R_SCOPE+=("$2"); R_TITLE+=("$3"); R_WHY+=("$4"); R_RE+=("$5"); }
+
+# start of a command: line start, or after ; & | ( { ` or whitespace
+CMD='(^|[;&|({`[:space:]])'
+SP='[[:space:]]'
+
+rule SUSPICIOUS all "Downloads something and runs it straight away" \
+"The output of a download is fed directly into an interpreter, so whatever the remote server sends is executed: unverified, and changeable at any time. This is the classic malware installer pattern." \
+"(curl|wget|fetch)\b[^|;&]*\|$SP*(sudo$SP+)?((ba|z|da|k|fi)?sh|python[0-9.]*|perl|ruby|node|php|source)\b|(\b(ba|z)?sh|\bsource|\beval|\bpython[0-9.]*)$SP+(-[a-z]+$SP+)*[[:punct:]]*(<\(|\\\$\()$SP*(curl|wget)"
+
+rule SUSPICIOUS all "Fetches from the network on its own" \
+"makepkg already downloads and checksum-verifies everything listed in source=(). A build or install script that goes to the network itself gets files nobody verified: the usual way a malicious package pulls in its real payload." \
+"$CMD(curl|wget|aria2c|axel|lftp|nc|ncat|netcat|socat|telnet|tftp|scp|sftp)$SP+[^[:space:])]|/dev/(tcp|udp)/|\bgit$SP+(clone|fetch|pull|submodule$SP+update|remote$SP+add)\b|\burllib|\brequests\.(get|post)|\burlopen\b|http\.client|XMLHttpRequest|\bfetch\(|Invoke-WebRequest"
+
+rule SUSPICIOUS all "Hidden or encoded commands" \
+"The recipe decodes or evaluates text at run time, so what actually executes cannot be read in the file. Legitimate packages have almost no reason to hide commands." \
+"base(64|32)$SP+(-[a-z]*d|--decode)|\bb64decode\b|\bfromhex\b|\batob\(|\bxxd$SP+-[a-z]*r|\bopenssl$SP+(enc|aes|des)|${CMD}eval$SP|(\\\\x[0-9a-f]{2}){4,}|(\\\\[0-7]{3}){4,}|\bexec$SP*\(|__import__|\brev$SP*\||@P\}|\\\$'[^']*\\\\(x[2-7][0-9a-f]|0?[4-7][0-7]|1[0-7][0-7])|[a-z]([\"']{2}[a-z]){2,}|\b(gzip|xz|zstd|bzip2)$SP+-[a-z]*d[a-z]*$SP*\||\b(z|xz|bz|zstd)cat\b[^|]*\|$SP*(ba|z)?sh\b"
+
+rule SUSPICIOUS all "Remote-access or crypto-miner building blocks" \
+"These are the parts remote shells, backdoors and crypto miners are made of. They have no place in packaging." \
+"\b(nc|ncat|netcat)\b.*$SP-[a-z]*e\b|\bbash$SP+-i\b|\bmkfifo\b|pty\.spawn|socket\.socket|reverse.?shell|meterpreter|msfvenom|\bxmrig\b|stratum\+tcp|cryptonight|\bminerd\b|keylog"
+
+rule SUSPICIOUS all "Touches passwords, keys or browser data" \
+"These are the places where login keys, saved passwords, cookies and wallets live. A package build or install script never needs them; info-stealers do." \
+"(^|[^a-z0-9])\.(ssh|gnupg|mozilla|aws|kube|electrum|bitcoin)(/|[^a-z0-9.]|$)|authorized_keys|\bid_(rsa|ed25519|ecdsa)\b|(^|[^a-z0-9])\.(netrc|git-credentials)\b|\.docker/config|(google-chrome|chromium|BraveSoftware|microsoft-edge|vivaldi)[^[:space:]]*/(Default|Profile|Login|Cookies|Local State)|Login Data|cookies\.sqlite|logins\.json|key[34]\.db|wallet\.dat|/etc/shadow|\.(bash|zsh)_history|/proc/[^/[:space:]]+/environ|\bsecret-tool\b|\bkeyctl\b"
+
+rule SUSPICIOUS all "Makes itself start automatically" \
+"Shell start-up files, cron, systemd units, autostart entries and preload settings are how something gets to run again at every login or boot. Some packages legitimately install services, but an update that newly adds this is exactly how malware persists." \
+"\.(bashrc|bash_profile|bash_login|zshrc|zshenv|zprofile|profile|xinitrc|xprofile|pam_environment)\b|/etc/profile|/etc/environment|fish/(config\.fish|conf\.d)|\bcrontab\b|/etc/cron|/var/spool/cron|\bsystemctl$SP+([-a-z=]+$SP+)*(enable|start|restart|link|preset)\b|/etc/systemd/|\.config/systemd|/etc/xdg/autostart|\.config/autostart|/etc/rc\.local|/etc/init\.d|/etc/udev/rules\.d|/etc/ld\.so|LD_PRELOAD|/etc/pam\.d|/etc/NetworkManager/dispatcher|${CMD}(nohup|disown|setsid)\b|\bat$SP+now\b"
+
+rule SUSPICIOUS all "Asks for root or weakens system security" \
+"Calling sudo, setting setuid/capability bits, adding sudo or polkit rules, creating users, or changing the firewall, hosts file, DNS or trusted certificates all widen what the package can do to the system beyond installing its own files." \
+"${CMD}(sudo|doas|pkexec)$SP+[^[:space:]]|${CMD}su$SP+(-|root\b)|/etc/sudoers|/etc/polkit-1|polkit-1/rules|\bsetcap\b|\bchmod$SP+[^;&|]*(\+[a-z]*s\b|${SP}[2467][0-7]{3}\b)|\b(useradd|usermod|chpasswd|visudo|setenforce|aa-disable)\b|\bufw$SP+disable|\biptables$SP+-[FAI]\b|/etc/hosts\b|/etc/resolv\.conf|update-ca-trust|\btrust$SP+anchor"
+
+rule SUSPICIOUS all "Tampers with pacman or core system programs" \
+"Installing pacman hooks, altering pacman's configuration or keyring, installing other packages from inside a build, or replacing core programs lets a package affect things far outside itself." \
+"/etc/pacman|libalpm/hooks|/var/lib/pacman|${CMD}pacman(-key)?$SP+-|${CMD}(yay|paru|pikaur|makepkg)$SP+-|/usr/bin/(sudo|su|ssh|gpg|pacman|bash|sh|login|passwd)([[:space:]\"]|$)"
+
+rule SUSPICIOUS all "Uses a paste site, file drop, tunnel or throw-away address" \
+"Paste sites, anonymous file drops, chat webhooks, tunnels, URL shorteners, bare IP addresses and throw-away domains are where malware fetches payloads from and sends stolen data to. Real projects publish from their own site or a code host." \
+"pastebin\.|paste\.(ee|rs|sh)|hastebin|ghostbin|rentry\.(co|org)|transfer\.sh|0x0\.st|termbin\.com|\bix\.io|file\.io|anonfiles|catbox\.moe|temp\.sh|gofile\.io|mega\.nz|discord(app)?\.com/api/webhooks|cdn\.discordapp\.com|api\.telegram\.org|ngrok|trycloudflare\.com|duckdns\.org|serveo\.net|localtunnel|loca\.lt|bit\.ly|tinyurl\.com|\bis\.gd|cutt\.ly|goo\.gl|\.onion\b|://[^/[:space:]\"]*\.(tk|ml|ga|cf|gq|top|lol|icu|click|cam|rest|cyou|sbs)([/:\"[:space:])]|$)|://[0-9]{1,3}(\.[0-9]{1,3}){3}([:/\"[:space:])]|$)"
+
+rule SUSPICIOUS all "Destructive command" \
+"This would delete or overwrite data outside the package's own build directory." \
+"\brm$SP+(-[a-z-]+$SP+)+[\"{]?(/|~|\\\$HOME|\\\$\{HOME\})(\*|\"|$SP|$|(usr|etc|var|boot|home|bin|lib|opt)/?\*?(\"|$SP|$))|--no-preserve-root|\bdd$SP+[^;&|]*of=/dev/|\bmkfs(\.[a-z0-9]+)?$SP|${CMD}shred$SP|\bwipefs\b|:\(\)$SP*\{"
+
+rule SUSPICIOUS recipe "A plain information field runs a command" \
+"Fields like pkgver, pkgdesc or source are supposed to be simple text. A command embedded in one runs the moment the PKGBUILD is read, before any build step, and is easy to overlook." \
+"^$SP*(pkgbase|pkgname|pkgver|pkgrel|epoch|pkgdesc|url|license|arch|groups|options|install|backup|validpgpkeys|(source|depends|makedepends|optdepends|provides|conflicts|replaces|[a-z0-9]+sums)(_[a-z0-9_]+)?)\+?=.*(\\\$\(|\`)"
+
+rule SUSPICIOUS install "Install script fetches outside code as root" \
+"An install script runs as root on your real system, after the build, with no checksums involved. Having it call npm, bun, pip or a similar tool means code from a public registry is downloaded and run as root. This is exactly how the June 2026 AUR attack worked: hijacked packages gained a tiny .install file that ran 'npm install' or 'bun add' on a malicious package." \
+"\b(npm|npx|pnpm|yarn|bun|bunx|deno|pip[0-9.]*|pipx|uv|gem|cargo|go)$SP+(install|i|ci|add|exec|dlx|x|run|get)\b|\b(npx|bunx)$SP"
+
+rule UNUSUAL install "Install script runs another script as root" \
+"Install scripts normally just refresh icon or desktop caches and print a message. One that hands a file to Python, a shell or another interpreter runs that file as root on your real system, outside the build. The July 2025 fake browser packages delivered their remote-access trojan through a script run this way." \
+"${CMD}(python[0-9.]*|perl|ruby|node|bun|deno|php|lua|bash|sh|zsh|source|\.)$SP+[^-[:space:]]"
+
+rule UNUSUAL all "Refers to your home directory" \
+"Packaging only works inside \$srcdir and \$pkgdir. Launcher scripts legitimately read per-user settings from ~/.config, but anything else that reads or writes your home directory deserves a look." \
+"\\\$HOME\b|\\\$\{HOME[}:]|(^|[[:space:]\"=:(])~/|/home/[a-z_\$*]|/root/|\\\$\{?XDG_(CONFIG|DATA|CACHE|STATE)_HOME|\\\$\{?SUDO_USER|\bgetent$SP+passwd"
+
+rule UNUSUAL all "Runs an inline script in another language" \
+"A one-line Python/Perl/Node program embedded in the recipe is harder to read than shell and a favourite place to tuck a downloader. Often harmless (version queries, text edits), so just read the line." \
+"\b(python[0-9.]*|perl|ruby|node|php|lua)$SP+(-[a-z]+$SP+)*-[a-z]*[cer]\b"
+
+rule UNUSUAL all "Installs from a language package registry during the build" \
+"These commands can download and run third-party code (including its install hooks) that the PKGBUILD's checksums do not cover. Common and legitimate in Node/Python packages, but worth knowing about when it newly appears." \
+"\b(pip[0-9.]*|pipx|uv)$SP+(install|sync)\b|\bnpm$SP+(install|i|ci|exec)\b|\bnpx\b|\b(yarn|pnpm|bun)$SP+(install|add|dlx)\b|\bcargo$SP+install\b|\bgo$SP+(install|get|run)\b|\bgem$SP+install\b"
+
+rule UNUSUAL all "Turns off a safety check" \
+"Certificate, signature or checksum verification is being bypassed, which removes the protection against a swapped or intercepted download." \
+"--no-check-certificate|--insecure\b|\bcurl${SP}[^|;&]*$SP-[a-z]*k[a-z]*$SP|--skip(pgpcheck|checksums|integ)|GIT_SSL_NO_VERIFY|sslVerify[[:space:]=]+false|verify$SP*=$SP*False|--trusted-host|NODE_TLS_REJECT_UNAUTHORIZED|strict-ssl[[:space:]=]+false|--allow-unauthenticated|--nogpgcheck"
+
+rule UNUSUAL recipe "Unencrypted download address" \
+"Plain http/ftp can be altered in transit. It is only safe when the file is also pinned by a checksum or PGP signature in the PKGBUILD." \
+"\b(http|ftp)://"
+
+# ---------------------------------------------------------------------
+# Lines added to $4 between commits $2 and $3, as "lineno:text".
+# Blank lines and comments are left out.
+# ---------------------------------------------------------------------
+added_lines() {
+    local dir="$1" base="$2" target="$3" path="$4"
+
+    git --literal-pathspecs -C "$dir" diff --no-color --no-ext-diff --no-textconv \
+        -U0 "$base" "$target" -- "$path" |
+    awk '
+        /^@@/ { hunk = 1; match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+        !hunk { next }
+        /^\+/ {
+            text = substr($0, 2)
+            if (text !~ /^[ \t]*(#|$)/) print n ":" text
+            n++
+        }'
+}
+
+# Trim a line for display
+show_line() {
+    local t="$1"
+    t="${t#"${t%%[![:space:]]*}"}"
+    (( ${#t} > 150 )) && t="${t:0:150}…"
+    printf '%s' "$t"
+}
+
+# ---------------------------------------------------------------------
+# Apply the pattern rules to the lines a change adds to one file
+#   $5 = recipe | install | other
+# ---------------------------------------------------------------------
+scan_added_lines() {
+    local dir="$1" base="$2" target="$3" path="$4" kind="$5"
+    local -a nums=() texts=()
+    local line i hit idx
+    local tmp="$SCAN_TMP/added"
+
+    while IFS= read -r line; do
+        nums+=("${line%%:*}")
+        texts+=("${line#*:}")
+    done < <(added_lines "$dir" "$base" "$target" "$path")
+    (( ${#texts[@]} > 0 )) || return 0
+
+    printf '%s\n' "${texts[@]}" > "$tmp"
+
+    for i in "${!R_RE[@]}"; do
+        case "${R_SCOPE[i]}" in
+            recipe)  [[ "$kind" == recipe || "$kind" == install ]] || continue ;;
+            install) [[ "$kind" == install ]] || continue ;;
+        esac
+        while IFS= read -r hit; do
+            idx=$(( ${hit%%:*} - 1 ))
+            add_finding "${R_SEV[i]}" "${R_TITLE[i]}" "${R_WHY[i]}" \
+                "$path:${nums[idx]}: $(show_line "${texts[idx]}")"
+        done < <(grep -niE -- "${R_RE[i]}" "$tmp" || true)
+    done
+
+    # Long base64-looking blobs (checksums are pure hex and do not count)
+    while IFS= read -r idx; do
+        idx=$(( idx - 1 ))
+        add_finding SUSPICIOUS "Hidden or encoded commands" \
+            "The recipe decodes or evaluates text at run time, so what actually executes cannot be read in the file. Legitimate packages have almost no reason to hide commands." \
+            "$path:${nums[idx]}: (long encoded blob) $(show_line "${texts[idx]:0:80}")"
+    done < <(awk '{
+                 s = $0
+                 while (match(s, /[A-Za-z0-9+\/=]{120,}/)) {
+                     t = substr(s, RSTART, RLENGTH)
+                     if (t ~ /[G-Zg-z+\/]/) { print NR; break }
+                     s = substr(s, RSTART + RLENGTH)
+                 }
+             }' "$tmp")
+    return 0
+}
+
+# ---------------------------------------------------------------------
+# PKGBUILD text on stdin → everything that is NOT a plain metadata
+# assignment (pkgver=, checksums, source=, depends=, _myvar=...).
+# What is left is the part that actually does something: functions and
+# any other commands. Comparing this between two versions tells a
+# routine version bump from a change in what the build does.
+# ---------------------------------------------------------------------
+strip_routine_lines() {
+    awk '
+    BEGIN {
+        word = "([A-Za-z0-9._:+~/@%{}=<>,*!?^-]|\\$\\{|\\$[A-Za-z_])"
+        dq   = "\"([^\"`$\\\\]|\\$\\{|\\$[A-Za-z_])*\""
+        sq   = "\047[^\047]*\047"
+        item = "(" word "+|" dq "|" sq ")+"
+        meta = "(pkgbase|pkgname|pkgver|pkgrel|epoch|pkgdesc|url|license|groups|install|changelog|options|backup|noextract|validpgpkeys|arch|(source|depends|makedepends|checkdepends|optdepends|provides|conflicts|replaces|(md5|sha1|sha224|sha256|sha384|sha512|b2|ck)sums)(_[a-z0-9_]+)?)"
+        custom = "_[A-Za-z0-9_]+"
+        name = "^[ \t]*(" meta "|" custom ")\\+?="
+    }
+    # nothing that could run a command while being assigned
+    function plain(s) { return s !~ /\$\(|`|@[A-Za-z]\}|<\(|>\(/ }
+    # drop a trailing comment
+    function body(s) { if (match(s, /[ \t]#[^"\047]*$/)) s = substr(s, 1, RSTART - 1); sub(/[ \t]+$/, "", s); return s }
+
+    in_array {
+        b = body($0)
+        if (plain(b) && b ~ ("^[ \t]*(" item "[ \t]*)*\\)?$")) {
+            if (b ~ /\)$/) in_array = 0
+            next
+        }
+        in_array = 0
+    }
+    /^[ \t]*$/ || /^[ \t]*#/ { next }
+    $0 ~ name {
+        b = body($0)
+        rest = b
+        sub(name, "", rest)
+        if (plain(b)) {
+            # a custom variable holding something that looks like a host name
+            # could redirect a download, so it is not treated as routine
+            if (b ~ ("^[ \t]*" custom) && rest ~ /[A-Za-z0-9-]+\.[A-Za-z]{2,}/) { print; next }
+            if (rest ~ ("^(" item ")?$")) next
+            if (rest ~ ("^\\(([ \t]*" item ")*[ \t]*\\)$")) next
+            if (rest ~ ("^\\(([ \t]*" item ")*$")) { in_array = 1; next }
+        }
+    }
+    { print }
+    '
+}
+
+# ---------------------------------------------------------------------
+# Text on stdin → where it downloads from, one "origin" per line.
+# For shared hosting (GitHub etc.) the account is part of the origin.
+# ---------------------------------------------------------------------
+origins() {
+    { grep -oE "[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]\"'<>()|;,]+" || true; } |
+    awk '{
+        u = $0
+        if (u ~ /^file:/) next
+        sub(/^[^:]*:\/\//, "", u)
+        sub(/[?#].*$/, "", u)
+        n = split(u, p, "/")
+        host = tolower(p[1])
+        sub(/^.*@/, "", host)
+        sub(/:[0-9]+$/, "", host)
+        if (host == "") next
+        key = host
+        if (host ~ /^(github\.com|raw\.githubusercontent\.com|gist\.github\.com|gist\.githubusercontent\.com|codeload\.github\.com|gitlab\.com|codeberg\.org|bitbucket\.org|git\.sr\.ht|gitea\.com|launchpad\.net|registry\.npmjs\.org|storage\.googleapis\.com|s3\.amazonaws\.com|huggingface\.co)$/ && n >= 2 && p[2] != "")
+            key = host "/" p[2]
+        else if (host ~ /sourceforge\.net$/ && n >= 3)
+            key = host "/" p[2] "/" p[3]
+        sub(/\.git$/, "", key)
+        print key
+    }' | sort -u
+}
+
+# Contents of a file at a commit (empty if it does not exist there)
+blob() { git -C "$1" show "$2:$3" 2>/dev/null || true; }
+
+# .SRCINFO on stdin → "source<TAB>algorithm<TAB>checksum" lines
+srcinfo_checksums() {
+    awk '
+    { sub(/^[ \t]+/, "") }
+    match($0, /^source(_[a-z0-9_]+)? = /) {
+        suf = substr($0, 7, RLENGTH - 9)
+        src[suf, ++ns[suf]] = substr($0, RLENGTH + 1)
+        next
+    }
+    match($0, /^[a-z0-9]+sums(_[a-z0-9_]+)? = /) {
+        k = substr($0, 1, RLENGTH - 3)
+        algo = k; sub(/sums.*$/, "", algo)
+        suf = k;  sub(/^[a-z0-9]+sums/, "", suf)
+        i = ++nc[algo, suf]
+        if ((suf, i) in src) print src[suf, i] "\t" algo "\t" substr($0, RLENGTH + 1)
+    }'
+}
+
+# ---------------------------------------------------------------------
+# Checks that compare the old and new PKGBUILD / .SRCINFO as a whole
+# ---------------------------------------------------------------------
+check_pkgbuild_changes() {
+    local dir="$1" base="$2" target="$3"
+    local old="$SCAN_TMP/old" new="$SCAN_TMP/new"
+    local out n
+
+    # 1. Did anything other than plain metadata change?
+    blob "$dir" "$base"   PKGBUILD | strip_routine_lines > "$old"
+    blob "$dir" "$target" PKGBUILD | strip_routine_lines > "$new"
+    out=$(diff --old-line-format='- %L' --new-line-format='+ %L' --unchanged-line-format='' \
+               "$old" "$new" || true)
+    if [[ -n "$out" ]] && ! grep -q '^+ ' <<<"$out"; then
+        NOTES+=("Some build steps were removed from the PKGBUILD (nothing was added).")
+    elif [[ -n "$out" ]]; then
+        n=$(wc -l <<<"$out")
+        (( n > 30 )) && out="$(head -n 30 <<<"$out")"$'\n'"… $(( n - 30 )) more changed lines (press d for the full diff)"
+        add_finding UNUSUAL "The build steps changed, not just the version" \
+            "A routine update only changes pkgver, pkgrel, checksums and similar fields. This one also changes what the build actually does (lines marked - were removed, + were added). That is usually an honest packaging fix, but it is also exactly where malicious commands get slipped in, so read it." \
+            "$out"
+    fi
+
+    # 2. New download locations (from the PKGBUILD text and from .SRCINFO)
+    {
+        blob "$dir" "$base" PKGBUILD | grep -vE '^[[:space:]]*#|^url=' || true
+        blob "$dir" "$base" .SRCINFO | sed -n 's/^[[:space:]]*source[_a-z0-9]* = //p'
+    } | origins > "$old"
+    {
+        blob "$dir" "$target" PKGBUILD | grep -vE '^[[:space:]]*#|^url=' || true
+        blob "$dir" "$target" .SRCINFO | sed -n 's/^[[:space:]]*source[_a-z0-9]* = //p'
+    } | origins > "$new"
+    out=$(comm -13 "$old" "$new")
+    if [[ -n "$out" ]]; then
+        add_finding SUSPICIOUS "Downloads from a new location" \
+            "The package now gets files from somewhere it did not before. A hijacked package typically keeps its name and description and quietly swaps in the attacker's download. Check that the new address really belongs to the software's publisher." \
+            "new:        $(paste -sd' ' <<<"$out")"$'\n'"previously: $(paste -sd' ' "$old")"
+    fi
+
+    # 3. Same remote file, different checksum
+    blob "$dir" "$base"   .SRCINFO | srcinfo_checksums > "$old"
+    blob "$dir" "$target" .SRCINFO | srcinfo_checksums > "$new"
+    out=$(awk -F'\t' '
+              NR == FNR { sum[$1 FS $2] = $3; next }
+              ($1 FS $2) in sum && sum[$1 FS $2] != $3 && $3 != "SKIP" && sum[$1 FS $2] != "SKIP" && $1 ~ /:\/\// && !seen[$1]++ { print $1 }
+          ' "$old" "$new")
+    if [[ -n "$out" ]]; then
+        add_finding UNUSUAL "Same download address, different contents" \
+            "The address is unchanged but the expected checksum is not, so the file behind it was replaced. Some vendors re-release under the same name or only offer a 'latest' link; otherwise a silently swapped file is a supply-chain warning sign." \
+            "$out"
+    fi
+
+    # 4. More sources exempted from checksum verification
+    n=$(blob "$dir" "$target" PKGBUILD | grep -v '^[[:space:]]*#' | grep -oE "[\"']SKIP[\"']" | wc -l || true)
+    out=$(blob "$dir" "$base" PKGBUILD | grep -v '^[[:space:]]*#' | grep -oE "[\"']SKIP[\"']" | wc -l || true)
+    if (( n > out )); then
+        add_finding UNUSUAL "Checksum verification skipped for more sources" \
+            "SKIP means makepkg accepts whatever is downloaded for that source. That is normal for git checkouts and detached .sig files, but for an ordinary download it removes the tamper check." \
+            "PKGBUILD: $out source(s) had SKIP before, $n now"
+    fi
+
+    # 5. Different install script hooked up
+    out=$(blob "$dir" "$target" PKGBUILD | grep -E '^[[:space:]]*install=' | sort -u || true)
+    if [[ -n "$out" && "$out" != "$(blob "$dir" "$base" PKGBUILD | grep -E '^[[:space:]]*install=' | sort -u || true)" ]]; then
+        add_finding UNUSUAL "Install script added or changed" \
+            "An install script runs as root on your system when the package is installed, upgraded or removed, outside the build sandbox. Changes to it are rare and should be read line by line." \
+            "PKGBUILD: $(show_line "$out")"
+    fi
+
+    # 6. New dependencies
+    srcinfo_deps() { sed -nE 's/^[[:space:]]*(make|check)?depends(_[a-z0-9_]+)? = ([^<>=:[:space:]]+).*/\3/p' | sort -u; }
+    blob "$dir" "$base"   .SRCINFO | srcinfo_deps > "$old"
+    blob "$dir" "$target" .SRCINFO | srcinfo_deps > "$new"
+    local dep tools="" foreign=""
+    while IFS= read -r dep; do
+        [[ -n "$dep" ]] || continue
+        case "$dep" in
+            npm|pnpm|yarn|bun|bun-bin|deno|python-pip|python-pipx|uv|tor|torsocks|proxychains-ng|socat|openbsd-netcat|gnu-netcat)
+                tools+="$dep "
+                ;;
+        esac
+        if ! pacman -Sp -- "$dep" >/dev/null 2>&1; then
+            foreign+="$dep "
+        fi
+    done < <(comm -13 "$old" "$new")
+    if [[ -n "$tools" ]]; then
+        add_finding UNUSUAL "New dependency on a downloader" \
+            "The package now requires a tool whose job is to fetch and run other code (npm, bun, pip, Tor and the like). In the June 2026 AUR attack every poisoned package gained a dependency on npm or bun so that its install script could pull in the malware. Normal for software written for that ecosystem; odd for anything else." \
+            "newly required: $tools"
+    fi
+    if [[ -n "$foreign" ]]; then
+        add_finding UNUSUAL "New dependency from outside the official repositories" \
+            "pacman cannot find this in the official repositories, so it would have to come from the AUR too: a second package, by possibly a different person, that this check has not looked at. Adding a dependency is a way to pull in malware without putting any suspicious line in the package itself." \
+            "newly required: $foreign"
+    fi
+
+    # 7. Different PGP keys accepted for signed sources
+    pgp_keys() { awk '/^validpgpkeys(\+)?=\(/ { f = 1 } f { print } f && /\)/ { f = 0 }' |
+                 { grep -v '^[[:space:]]*#' || true; } | { grep -oiE '[0-9a-f]{40}' || true; } |
+                 tr 'a-f' 'A-F' | sort -u; }
+    blob "$dir" "$base"   PKGBUILD | pgp_keys > "$old"
+    blob "$dir" "$target" PKGBUILD | pgp_keys > "$new"
+    out=$(comm -13 "$old" "$new")
+    if [[ -n "$out" && -s "$old" ]]; then
+        add_finding SUSPICIOUS "Accepts a different signing key for its sources" \
+            "Signed source files are checked against the keys listed in validpgpkeys. Adding a key means files signed by someone else now pass. Developers do rotate keys, so confirm the new key on the project's own website." \
+            "new key(s): $(paste -sd' ' <<<"$out")"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------
+# AUR-side checks: is the package still there, who maintains it
+# ---------------------------------------------------------------------
+check_aur_metadata() {
+    local dir="$1" pkg="$2" is_new="$3"
+    local stored now age
+
+    if (( ! AUR_OK )); then
+        NOTES+=("AUR metadata could not be fetched, so the maintainer check was skipped.")
+        if (( is_new )); then
+            add_finding UNUSUAL "Could not check how established this new package is" \
+                "For a package you have never installed, its age, votes and maintainer are the main protection against freshly uploaded look-alikes such as the fake browser packages of 2025. That information could not be fetched this time." \
+                "https://aur.archlinux.org/packages/$pkg"
+        fi
+        return 0
+    fi
+
+    if [[ -z "${AUR_MAINT[$pkg]:-}" ]]; then
+        add_finding SUSPICIOUS "No longer listed in the AUR" \
+            "The AUR has no package with this name any more. Packages disappear when they are merged, renamed or moved to the official repositories, and also when AUR staff delete them, which is what happens to malware." \
+            "https://aur.archlinux.org/packages/$pkg"
+        return 0
+    fi
+
+    stored=$(cat "$(maintainer_file "$dir")" 2>/dev/null || true)
+    if [[ -n "$stored" && "$stored" != "${AUR_MAINT[$pkg]}" ]]; then
+        add_finding SUSPICIOUS "The package has a different maintainer" \
+            "When a maintainer gives up a package anyone can adopt it, and whoever does controls what it installs. Several malicious AUR updates arrived exactly this way. Look at the new maintainer's account and the package comments before trusting changes from them." \
+            "was: $stored    now: ${AUR_MAINT[$pkg]}    (https://aur.archlinux.org/packages/$pkg)"
+    fi
+
+    if (( is_new )); then
+        now=$(date +%s)
+        age=$(( (now - ${AUR_FIRST[$pkg]:-0}) / 86400 ))
+        if (( age < 90 || ${AUR_VOTES[$pkg]:-0} < 5 )); then
+            add_finding UNUSUAL "New or little-used package" \
+                "The recent malware waves were freshly uploaded look-alike packages with almost no votes. Age and votes prove nothing by themselves, but an old, popular package has had far more eyes on it." \
+                "first submitted $age days ago, ${AUR_VOTES[$pkg]:-0} votes, maintainer ${AUR_MAINT[$pkg]}"
+        fi
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------
+# Scan everything that changed between $3 (last approved) and $4.
+# Fills F_* and NOTES.
+#   $5 = 1 → first review of a freshly cloned package (scan everything)
+# ---------------------------------------------------------------------
+scan_changes() {
+    local dir="$1" pkg="$2" base="$3" target="$4" is_new="$5"
+    local st path kind mime out functional=0
+    local -a lines=()
+
+    F_SEV=() F_TITLE=() F_WHY=() F_EVID=()
+    NOTES=()
+
+    while IFS= read -r -d '' st && IFS= read -r -d '' path; do
+        [[ "$st" == D* ]] && continue
+
+        case "$path" in
+            .SRCINFO|.gitignore|.gitattributes|.editorconfig|.nvchecker.toml|REUSE.toml|LICENSE*|LICENCE*|COPYING*|README*|*.md)
+                continue
+                ;;
+        esac
+
+        # Binary files cannot be read; pictures and PDFs are let through
+        if [[ "$(git --literal-pathspecs -C "$dir" diff --numstat "$base" "$target" -- "$path")" == -* ]]; then
+            mime=$(git -C "$dir" show "$target:$path" 2>/dev/null | file -b --mime-type - 2>/dev/null || true)
+            case "$mime" in
+                image/*|application/pdf) ;;
+                *)
+                    add_finding SUSPICIOUS "Binary file in the package repository" \
+                        "AUR packages are supposed to be readable recipes that download the program from its publisher. A binary blob shipped inside the recipe cannot be reviewed and never passes through the publisher's hands." \
+                        "$path ($mime)"
+                    ;;
+            esac
+            continue
+        fi
+
+        kind=other
+        case "$path" in
+            PKGBUILD)
+                kind=recipe
+                ;;
+            *.install)
+                kind=install
+                if (( ! is_new )); then
+                    mapfile -t lines < <(added_lines "$dir" "$base" "$target" "$path" | head -n 15)
+                    out=$(for st in "${lines[@]}"; do echo "$path:${st%%:*}: $(show_line "${st#*:}")"; done)
+                    add_finding UNUSUAL "Install script added or changed" \
+                        "An install script runs as root on your system when the package is installed, upgraded or removed, outside the build sandbox. Changes to it are rare and should be read line by line." \
+                        "${out:-$path}"
+                fi
+                ;;
+            *.patch|*.diff)
+                NOTES+=("Patch $path was added or changed. Patches alter the program's source code and are not scanned.")
+                continue
+                ;;
+            *)
+                if (( ! is_new )); then
+                    mapfile -t lines < <(added_lines "$dir" "$base" "$target" "$path" | head -n 15)
+                    out=$(for st in "${lines[@]}"; do echo "$path:${st%%:*}: $(show_line "${st#*:}")"; done)
+                    add_finding UNUSUAL "A file shipped with the package changed" \
+                        "Besides the PKGBUILD, the package repository carries files that get installed or run (launcher scripts, desktop entries, service units, configuration). Malicious updates have hidden their payload in such files, for example in a browser's launcher script, so new lines in them are shown here." \
+                        "${out:-$path}"
+                fi
+                ;;
+        esac
+
+        [[ -n "$(added_lines "$dir" "$base" "$target" "$path" | head -n 1)" ]] && functional=1
+        scan_added_lines "$dir" "$base" "$target" "$path" "$kind"
+    done < <(git -C "$dir" diff --no-renames --name-status -z "$base" "$target")
+
+    if (( ! is_new )); then
+        check_pkgbuild_changes "$dir" "$base" "$target"
+
+        # Commits by someone who never committed to this package before
+        out=$(comm -13 <(git -C "$dir" log --format='%an' "$base" | sort -u) \
+                       <(git -C "$dir" log --format='%an' "$base..$target" | sort -u))
+        if [[ -n "$out" ]]; then
+            add_finding UNUSUAL "Change made by someone new to this package" \
+                "None of this package's earlier commits were made under this name. It can be a new co-maintainer, or someone who took the package over. (Git author names are self-declared, so this is a hint, not proof.)" \
+                "$(paste -sd',' <<<"$out" | sed 's/,/, /g')"
+        fi
+    else
+        out=$({ blob "$dir" "$target" PKGBUILD | grep -vE '^[[:space:]]*#|^url=' || true; } | origins | paste -sd' ')
+        [[ -n "$out" ]] && NOTES+=("Downloads from: $out")
+    fi
+
+    check_aur_metadata "$dir" "$pkg" "$is_new"
+
+    # Something that gets built or run changed, but the version did not.
+    # Weak by itself (honest maintainers forget), so alone it is only noted.
+    if (( ! is_new && functional )); then
+        srcinfo_version() { sed -nE 's/^[[:space:]]*(epoch|pkgver|pkgrel) = //p' | paste -sd'-'; }
+        out=$(blob "$dir" "$target" .SRCINFO | srcinfo_version)
+        if [[ -n "$out" && "$out" == "$(blob "$dir" "$base" .SRCINFO | srcinfo_version)" ]]; then
+            if (( ${#F_TITLE[@]} > 0 )); then
+                add_finding UNUSUAL "The package changed but its version number did not" \
+                    "A maintainer who changes how a package is built normally raises pkgrel so that everyone gets the rebuilt package. The malicious commits of the 2026 AUR attacks left the version untouched. Honest maintainers forget too, so this only counts together with the other findings." \
+                    "still version $out"
+            else
+                NOTES+=("The package files changed without a version bump (still $out).")
+            fi
+        fi
+    fi
+
+    return 0
+}
+
+# ---------------------------------------------------------------------
+# Show the findings of the last scan
+# ---------------------------------------------------------------------
+show_findings() {
+    local i n colour line shown sev
+
+    for sev in SUSPICIOUS UNUSUAL; do
+        for i in "${!F_TITLE[@]}"; do
+            [[ "${F_SEV[i]}" == "$sev" ]] || continue
+            colour="$RED"
+            [[ "$sev" == UNUSUAL ]] && colour="$YELLOW"
+
+            echo -e "\n  ${colour}${BOLD}[$sev] ${F_TITLE[i]}${RESET}"
+            fold -s -w 74 <<<"${F_WHY[i]}" | sed 's/^/    /'
+            n=0
+            shown=0
+            while IFS= read -r line; do
+                n=$(( n + 1 ))
+                if [[ "$line" == "… "* ]] || (( n <= 30 )); then
+                    echo -e "      ${colour}>${RESET} $line"
+                    shown=$(( shown + 1 ))
+                fi
+            done <<<"${F_EVID[i]}"
+            (( n > shown )) && echo "      … and $(( n - shown )) more (press d for the full diff)"
+        done
+    done
+    return 0
+}
+
+show_notes() {
+    local note
+    for note in "${NOTES[@]}"; do
+        echo "  Note: $note"
+    done
+    return 0
+}
+
+# Remember that $2 (and the current maintainer) is approved for $1
+mark_reviewed() {
+    local dir="$1" target="$2" pkg="$3"
+
+    echo "$target" > "$(reviewed_file "$dir")"
+    if (( AUR_OK )) && [[ -n "${AUR_MAINT[$pkg]:-}" ]]; then
+        echo "${AUR_MAINT[$pkg]}" > "$(maintainer_file "$dir")"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------
+# Scan the changes from $3 to $4 and, if anything is flagged, ask.
+# Returns 0 if it is fine to go on (clean or approved), 1 if declined.
+# ---------------------------------------------------------------------
+review_changes() {
+    local dir="$1" pkg="$2" base="$3" target="$4" is_new="$5"
+    local what reply nsus=0 i
+
+    if (( is_new )); then
+        what="first review of the whole package"
+    else
+        what="$(git -C "$dir" rev-list --count "$base..$target" 2>/dev/null || echo '?') new commit(s)"
+    fi
+
+    scan_changes "$dir" "$pkg" "$base" "$target" "$is_new"
+
+    if (( ${#F_TITLE[@]} == 0 )); then
+        echo -e "${GREEN}Malware check: $what, nothing suspicious${RESET}"
+        show_notes
+        mark_reviewed "$dir" "$target" "$pkg"
+        return 0
+    fi
+
+    for i in "${!F_SEV[@]}"; do
+        [[ "${F_SEV[i]}" == SUSPICIOUS ]] && nsus=$(( nsus + 1 ))
+    done
+
+    echo -e "\n${RED}${BOLD}Malware check for $pkg ($what): ${#F_TITLE[@]} thing(s) need your attention${RESET}"
+    show_findings
+    echo
+    show_notes
+    if (( nsus == 0 )); then
+        echo "  Nothing here matches a known malware pattern; these are changes that go"
+        echo "  beyond a routine version bump and are worth a glance."
+    fi
+
+    while true; do
+        printf '\n%b' "${BOLD}Build and install $pkg anyway?${RESET} [y] yes   [n] no, skip it (default)   [d] show the full diff: "
+        if ! IFS= read -r reply 2>/dev/null </dev/tty; then
+            echo
+            echo "No terminal to ask on, so $pkg is not approved."
+            return 1
+        fi
+        case "$reply" in
+            y|Y|yes|YES)
+                mark_reviewed "$dir" "$target" "$pkg"
+                return 0
+                ;;
+            d|D)
+                git -C "$dir" diff "$base" "$target" || true
+                ;;
+            *)
+                echo "Skipping $pkg. It stays at the installed version and you will be asked again next run."
+                return 1
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------
+# When there is nothing new to review, still say so if the package has
+# vanished from the AUR or changed hands since it was last approved.
+# ---------------------------------------------------------------------
+standing_warnings() {
+    local dir="$1" pkg="$2" stored
+
+    (( AUR_OK )) || return 0
+
+    if [[ -z "${AUR_MAINT[$pkg]:-}" ]]; then
+        echo -e "${YELLOW}Warning: $pkg is no longer listed in the AUR (merged, renamed, or deleted by AUR staff)${RESET}"
+        warnings+=("$pkg: no longer listed in the AUR, see https://aur.archlinux.org/packages/$pkg")
+        return 0
+    fi
+
+    stored=$(cat "$(maintainer_file "$dir")" 2>/dev/null || true)
+    if [[ -z "$stored" ]]; then
+        echo "${AUR_MAINT[$pkg]}" > "$(maintainer_file "$dir")"
+    elif [[ "$stored" != "${AUR_MAINT[$pkg]}" ]]; then
+        echo -e "${YELLOW}Warning: $pkg changed maintainer ($stored → ${AUR_MAINT[$pkg]}); its next update will need your approval${RESET}"
+        warnings+=("$pkg: maintainer changed from $stored to ${AUR_MAINT[$pkg]}")
+    fi
+    return 0
+}
+
+###############################################
+# Helper: handle missing PKGBUILD
+###############################################
+handle_missing_pkgbuild() {
+    local dir="$1"
+    local pkg="$2"
+
+    # Count visible (non-hidden) items
+    local visible_items
+    visible_items=$(find "$dir" -mindepth 1 -maxdepth 1 ! -name ".*" | wc -l)
+
+    if (( visible_items > 0 )); then
+        echo -e "${RED}Directory has visible contents but no PKGBUILD — marking failed${RESET}"
+        failed+=("$pkg")
+        return 0
+    fi
+
+    if is_in "$pkg" "${created[@]}"; then
+        echo "No checkout yet — getting $pkg from the AUR"
+    else
+        echo -e "${RED}Directory has no visible contents — treating as empty${RESET}"
+    fi
+
+    # Remove hidden junk including .git
+    find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
+    if git clone "https://aur.archlinux.org/${pkg}.git" "$dir" && [[ -f "$dir/PKGBUILD" ]]; then
+        echo -e "${GREEN}Clone successful${RESET}"
+        # Never reviewed: the whole package goes through the malware check
+        echo none > "$(reviewed_file "$dir")"
+        handle_existing_pkgbuild "$dir" "$pkg"
+    else
+        echo -e "${RED}Clone failed — package not found in AUR${RESET}"
+        failed+=("$pkg")
+    fi
+    return 0
+}
+
+################################################
+# Helper: remove files no longer referenced
+# by current PKGBUILD (old downloaded sources)
+################################################
+prune_unused_files() {
+    local dir="$1"
+
+    (
+        cd "$dir" || exit 1
+
+        local -a keep=() tracked=()
+        local f
+
+        # Files currently referenced by PKGBUILD
+        mapfile -t keep < <(source_files .)
+
+        # Never remove anything that belongs to the AUR git repository
+        mapfile -t tracked < <(git ls-files 2>/dev/null)
+
+        # Always keep package metadata
+        keep+=(
+            "${tracked[@]}"
+            "PKGBUILD"
+            ".SRCINFO"
+        )
+
+        while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+
+            # Keep current package files and signatures
+            case "$f" in
+                *.pkg.tar.*)
+                    continue
+                    ;;
+            esac
+
+            # Keep files referenced by PKGBUILD or tracked by git
+            if is_in "$f" "${keep[@]}"; then
+                continue
+            fi
+
+            # Keep common packaging helper files, license/docs, .gitignore
+            case "$f" in
+                *.install|*.patch|*.diff|*.desktop|*.service|*.sh|*.pdf|*.html|*.md|*.lic|*.license|*.txt|*.spdx|*.rst|*.json|.gitignore)
+                    continue
+                    ;;
+            esac
+
+            echo "Removing stale file: $f"
+            rm -f -- "$f"
+        done < <(find . -maxdepth 1 -type f -printf '%f\n')
+    )
+}
+
+###############################################
+# Helper: makepkg writes the version it computed
+# into the PKGBUILD of a VCS (-git etc.) package.
+# If that is the only local edit, undo it so the
+# maintainer's new PKGBUILD can be applied.
+###############################################
+drop_makepkg_version_edit() {
+    local dir="$1" other
+
+    git -C "$dir" diff --quiet -- PKGBUILD 2>/dev/null && return 0
+
+    other=$(git -C "$dir" diff --no-color --no-ext-diff -U0 -- PKGBUILD |
+            awk '/^@@/ { hunk = 1; next }
+                 hunk && /^[+-]/ && !/^[+-](pkgver|pkgrel)=/' || true)
+    if [[ -z "$other" ]]; then
+        git -C "$dir" checkout --quiet -- PKGBUILD || true
+    fi
+    return 0
+}
+
+###############################################
+# Helper: handle existing PKGBUILD
+###############################################
+handle_existing_pkgbuild() {
+    local dir="$1"
+    local pkg="$2"
+    local head target reviewed base is_new=0 force=0 changed=0
+
+    if ! head=$(git -C "$dir" rev-parse --verify --quiet 'HEAD^{commit}'); then
+        echo -e "${RED}Not a usable git checkout — marking failed${RESET}"
+        failed+=("$pkg")
+        return 0
+    fi
+
+    # Last commit that passed the malware check. On the first run the
+    # version that is already checked out is taken as the trusted baseline.
+    reviewed=$(cat "$(reviewed_file "$dir")" 2>/dev/null || true)
+    if [[ -z "$reviewed" ]]; then
+        reviewed="$head"
+        echo "$head" > "$(reviewed_file "$dir")"
+        echo "Malware check: taking the current checkout (${head:0:7}) as the trusted baseline"
+    fi
+
+    # Download updates without applying them yet
+    if ! git -C "$dir" fetch --quiet; then
+        echo -e "${RED}git fetch failed — marking failed${RESET}"
+        failed+=("$pkg")
+        return 0
+    fi
+
+    target=$(git -C "$dir" rev-parse --verify --quiet '@{upstream}^{commit}' 2>/dev/null) ||
+        target=$(git -C "$dir" rev-parse --verify --quiet 'FETCH_HEAD^{commit}' 2>/dev/null) ||
+        target="$head"
+
+    # Nothing new upstream (or local commits on top of it)
+    if git -C "$dir" merge-base --is-ancestor "$target" "$head" 2>/dev/null; then
+        target="$head"
+    fi
+
+    if [[ "$reviewed" == none ]]; then
+        base="$EMPTY_TREE"
+        is_new=1
+    elif git -C "$dir" cat-file -e "$reviewed^{commit}" 2>/dev/null; then
+        base="$reviewed"
+    else
+        base="$head"
+    fi
+
+    # Nothing from an unreviewed commit is run before this point
+    if [[ "$base" != "$target" ]]; then
+        if ! review_changes "$dir" "$pkg" "$base" "$target" "$is_new"; then
+            declined+=("$pkg")
+            return 0
+        fi
+    else
+        standing_warnings "$dir" "$pkg"
+    fi
+
+    if [[ "$head" != "$target" ]]; then
+        if ! git -C "$dir" diff --quiet "$head" "$target" -- PKGBUILD; then
+            changed=1
+            drop_makepkg_version_edit "$dir"
+        fi
+        if ! git -C "$dir" merge --ff-only --quiet "$target"; then
+            echo -e "${RED}Could not fast-forward to the new version (local changes?) — marking failed${RESET}"
+            failed+=("$pkg")
+            return 0
+        fi
+    fi
+
+    if (( changed )); then
+        echo -e "${RED}PKGBUILD changed — rebuilding${RESET}"
+        force=1
+    elif (( FORCE )); then
+        echo -e "${RED}Rebuilding as asked (--force)${RESET}"
+        force=1
+    else
+        echo -e "${GREEN}Up to date${RESET}"
+    fi
+    update_if_needed "$dir" "$pkg" "$force"
+    return 0
+}
+
+###############################################
+# Main loop
+###############################################
+targets=()    # package directories to handle
+created=()    # those made just now for a package named on the command line
+
+if (( ${#names[@]} > 0 )); then
+    for pkg in "${names[@]}"; do
+        is_in "$pkg" "${targets[@]}" && continue
+        if [[ ! -d "$pkg" ]]; then
+            mkdir -- "$pkg"
+            created+=("$pkg")
+        fi
+        targets+=("$pkg")
+    done
+else
+    for d in */; do
+        [[ -d "$d" ]] && targets+=("${d%/}")
+    done
+fi
+
+if (( ${#targets[@]} == 0 )); then
+    echo "There are no packages in $AUR_DIR yet. Add one with:  $PROG <package>"
+    exit 0
+fi
+
+fetch_aur_metadata
+
+for pkg in "${targets[@]}"; do
+    echo -e "\n==> Checking $pkg"
+
+    if [[ ! -f "$pkg/PKGBUILD" ]]; then
+        handle_missing_pkgbuild "$pkg" "$pkg"
+
+        # Do not leave a folder behind for a name the AUR does not have
+        if is_in "$pkg" "${created[@]}" && [[ ! -f "$pkg/PKGBUILD" ]]; then
+            rm -rf -- "$pkg"
+        fi
+        continue
+    fi
+
+    handle_existing_pkgbuild "$pkg" "$pkg"
+done
+
+###############################################
+# Summary
+###############################################
+if (( ${#skipped[@]} + ${#updated[@]} + ${#failed[@]} + ${#declined[@]} == 0 )); then
+    echo -e "\nNo results."
+    exit 0
+fi
+
+echo -e "\n=============================="
+echo -e "Update Summary"
+echo -e "=============================="
+
+if [[ ${#skipped[@]} -gt 0 ]]; then
+    echo -e "${GREEN}Up to date:${RESET}"
+    printf "  %s\n" "${skipped[@]}"
+fi
+
+if [[ ${#updated[@]} -gt 0 ]]; then
+    echo -e "\n${RED}Updated:${RESET}"
+    printf "  %s\n" "${updated[@]}"
+fi
+
+if [[ ${#declined[@]} -gt 0 ]]; then
+    echo -e "\n${YELLOW}Not approved after malware check (left as they were):${RESET}"
+    printf "  %s\n" "${declined[@]}"
+fi
+
+if [[ ${#warnings[@]} -gt 0 ]]; then
+    echo -e "\n${YELLOW}Warnings:${RESET}"
+    printf "  %s\n" "${warnings[@]}"
+fi
+
+###############################################
+# Optional program of your own to run afterwards
+# (POST_RUN_HOOK in the configuration file)
+###############################################
+if [[ -n "$POST_RUN_HOOK" ]]; then
+    echo
+    if [[ -x "$POST_RUN_HOOK" ]]; then
+        "$POST_RUN_HOOK" || true
+    else
+        echo -e "${YELLOW}POST_RUN_HOOK is set to $POST_RUN_HOOK, which is not a program that can be run${RESET}"
+    fi
+fi
+
+if [[ ${#failed[@]} -gt 0 ]]; then
+    echo -e "\n${RED}Failed:${RESET}"
+    printf "  %s\n" "${failed[@]}"
+    exit 1
+fi
