@@ -25,11 +25,14 @@ sourced, built or installed.
 
 ## Installing
 
-From the AUR, as [aur-update](https://aur.archlinux.org/packages/aur-update):
+From the AUR, where the package is called
+[aur-update-checked](https://aur.archlinux.org/packages/aur-update-checked).
+(The plain name `aur-update` belonged to an older, unrelated package.) The
+command it installs is `aur-update`.
 
 ```
-git clone https://aur.archlinux.org/aur-update.git ~/aur/aur-update
-cd ~/aur/aur-update
+git clone https://aur.archlinux.org/aur-update-checked.git ~/aur/aur-update-checked
+cd ~/aur/aur-update-checked
 makepkg -si
 ```
 

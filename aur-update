@@ -9,7 +9,7 @@
 set -euo pipefail
 
 PROG=aur-update
-VERSION=1.0.0
+VERSION=1.0.1
 
 SYSTEM_CONF=/etc/aur-update.conf
 USER_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/aur-update/aur-update.conf"
