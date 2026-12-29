@@ -75,6 +75,8 @@ to the other text files in the package repository, for:
 - a download piped straight into a shell or interpreter;
 - network access of the recipe's own, outside `source=()`;
 - encoded, obfuscated or `eval`ed commands, and long encoded blobs;
+- control characters, escape sequences and invisible or direction-changing
+  Unicode characters, which make a line look different from what it is;
 - parts of reverse shells and crypto miners;
 - access to SSH and GPG keys, browser profiles, wallets and password stores;
 - ways of starting automatically: shell start-up files, cron, systemd, autostart;
@@ -106,6 +108,11 @@ It also compares the old and the new version of the package as a whole:
 And it asks the AUR about the package: whether it is still listed, whether its
 maintainer changed since you last accepted it, and, for a package you are
 installing for the first time, how old it is and how many votes it has.
+
+Whatever it shows you from a package (the flagged lines, the full diff, names
+and versions) is printed as plain text: control characters and invisible
+Unicode characters are replaced by `�` first, so a package cannot use escape
+sequences to erase or rewrite what is reported about it.
 
 What it remembers is kept inside each checkout's `.git` folder:
 `aur-update-reviewed` holds the last commit you accepted and

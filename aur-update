@@ -9,7 +9,7 @@
 set -euo pipefail
 
 PROG=aur-update
-VERSION=1.0.1
+VERSION=1.0.2
 
 SYSTEM_CONF=/etc/aur-update.conf
 USER_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/aur-update/aur-update.conf"
@@ -29,8 +29,30 @@ else
     RED='' GREEN='' YELLOW='' BOLD='' RESET=''
 fi
 
+# Text that comes from a package, the AUR or a file name must never reach the
+# terminal as it is: escape sequences in it could erase or rewrite what this
+# program reports about that very package. clean_filter replaces control
+# characters (other than newline and tab) and invisible or direction-changing
+# Unicode characters with U+FFFD; nothing here interprets backslashes.
+clean_filter() {
+    LC_ALL=C sed \
+        -e 's/[\x01-\x08\x0b-\x1f\x7f]/\xef\xbf\xbd/g' \
+        -e 's/\xc2[\x80-\x9f]/\xef\xbf\xbd/g' \
+        -e 's/\xe2\x80[\x8b-\x8f\xa8-\xae]/\xef\xbf\xbd/g' \
+        -e 's/\xe2\x81[\xa0-\xa9]/\xef\xbf\xbd/g' \
+        -e 's/\xef\xbb\xbf/\xef\xbf\xbd/g'
+}
+clean() { printf '%s' "$1" | clean_filter; }
+
+# say COLOUR TEXT...: one line in a colour. Only COLOUR is interpreted.
+say() {
+    local colour="$1"
+    shift
+    printf '%b%s%b\n' "$colour" "$(clean "$*")" "$RESET"
+}
+
 die() {
-    echo -e "${RED}$PROG: $*${RESET}" >&2
+    say "$RED" "$PROG: $*" >&2
     exit 2
 }
 
@@ -307,19 +329,19 @@ ensure_pacman_trust() {
     pacman_trusts "$pkgfile" && return 0
 
     # 1. The key may be fine but pacman's trust database out of date
-    echo -e "${RED}pacman does not trust the package signature — refreshing pacman's trust database${RESET}"
+    say "$RED" "pacman does not trust the package signature — refreshing pacman's trust database"
     rebuild_pacman_trustdb || true
     pacman_trusts "$pkgfile" && return 0
 
     fpr=$(gpg --status-fd 1 --verify "$pkgfile.sig" "$pkgfile" 2>/dev/null |
           awk '$2 == "VALIDSIG" { print $NF }') || true
     if [[ -z "$fpr" ]]; then
-        echo -e "${RED}Could not determine which key signed $pkgfile${RESET}"
+        say "$RED" "Could not determine which key signed $pkgfile"
         return 1
     fi
 
     # 2. pacman's copy of the key may be missing or outdated (expired)
-    echo -e "${RED}Still not trusted — copying current public key $fpr into pacman's keyring${RESET}"
+    say "$RED" "Still not trusted — copying current public key $fpr into pacman's keyring"
     keyfile=$(mktemp)
     if gpg --export "$fpr" > "$keyfile" && [[ -s "$keyfile" ]]; then
         sudo pacman-key --add "$keyfile" || true
@@ -329,12 +351,12 @@ ensure_pacman_trust() {
     pacman_trusts "$pkgfile" && return 0
 
     # 3. The key may never have been locally signed in pacman's keyring
-    echo -e "${RED}Still not trusted — locally signing key $fpr in pacman's keyring${RESET}"
+    say "$RED" "Still not trusted — locally signing key $fpr in pacman's keyring"
     sudo pacman-key --lsign-key "$fpr" || true
     rebuild_pacman_trustdb || true
     pacman_trusts "$pkgfile" && return 0
 
-    echo -e "${RED}pacman still does not trust key $fpr; check it with:${RESET}"
+    say "$RED" "pacman still does not trust key $fpr; check it with:"
     echo "  pacman-key --list-sigs $fpr"
     return 1
 }
@@ -353,7 +375,7 @@ build_and_install() {
     clean_old_packages "$dir"
 
     if ! (cd "$dir" && makepkg -sf --noconfirm); then
-        echo -e "${RED}Build failed for $pkg${RESET}"
+        say "$RED" "Build failed for $pkg"
         return 1
     fi
 
@@ -362,20 +384,20 @@ build_and_install() {
     mapfile -t pkgfiles < <(built_packages "$dir" "$pkg")
 
     if (( ${#pkgfiles[@]} == 0 )); then
-        echo -e "${RED}Build failed for $pkg (no package file produced)${RESET}"
+        say "$RED" "Build failed for $pkg (no package file produced)"
         return 1
     fi
 
     if [[ -n "$SIGN_KEY" ]]; then
         for f in "${pkgfiles[@]}"; do
             if ! gpg --yes --detach-sign --no-armor --local-user "$SIGN_KEY" "$f"; then
-                echo -e "${RED}Signing failed for $f (SIGN_KEY is $SIGN_KEY)${RESET}"
+                say "$RED" "Signing failed for $f (SIGN_KEY is $SIGN_KEY)"
                 return 1
             fi
         done
 
         if ! ensure_pacman_trust "${pkgfiles[0]}"; then
-            echo -e "${RED}Built $pkg but pacman will not accept its signature — not installed${RESET}"
+            say "$RED" "Built $pkg but pacman will not accept its signature — not installed"
             return 1
         fi
     else
@@ -387,7 +409,7 @@ build_and_install() {
     fi
 
     if ! sudo pacman -U --noconfirm "${pkgfiles[@]}"; then
-        echo -e "${RED}Built $pkg but pacman failed to install it${RESET}"
+        say "$RED" "Built $pkg but pacman failed to install it"
         if [[ -z "$SIGN_KEY" && "$(pacman-conf LocalFileSigLevel 2>/dev/null || true)" == *PackageRequired* ]]; then
             echo "pacman.conf requires local packages to be signed (LocalFileSigLevel)."
             echo "Set SIGN_KEY in $USER_CONF to have $PROG sign what it builds."
@@ -412,7 +434,7 @@ update_if_needed() {
 
     local srcver instver
     if ! srcver=$(pkgbuild_version "$PKGBUILD") || [[ -z "$srcver" ]]; then
-        echo -e "${RED}Could not read version from $PKGBUILD${RESET}"
+        say "$RED" "Could not read version from $PKGBUILD"
         failed+=("$pkg")
         return 0
     fi
@@ -423,7 +445,7 @@ update_if_needed() {
         return 0
     fi
 
-    echo -e "${RED}Installing $pkg ($srcver)${RESET}"
+    say "$RED" "Installing $pkg ($srcver)"
 
     if build_and_install "$dir" "$pkg"; then
         updated+=("$pkg")
@@ -660,6 +682,18 @@ scan_added_lines() {
                 "$path:${nums[idx]}: $(show_line "${texts[idx]}")"
         done < <(grep -niE -- "${R_RE[i]}" "$tmp" || true)
     done
+
+    # Characters that make a line look different from what it is: control
+    # characters (a carriage return at the very end of a line is just a
+    # Windows line ending) and invisible or direction-changing Unicode
+    while IFS= read -r idx; do
+        idx=$(( idx - 1 ))
+        add_finding SUSPICIOUS "Invisible or control characters" \
+            "Escape sequences, carriage returns and invisible or direction-changing Unicode characters can make a line read differently on screen than what actually runs. Each one is shown here as a replacement character (U+FFFD)." \
+            "$path:${nums[idx]}: $(show_line "${texts[idx]}")"
+    done < <(LC_ALL=C sed 's/\r$//' "$tmp" |
+             LC_ALL=C grep -n -E $'[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xa9]' |
+             cut -d: -f1)
 
     # Long base64-looking blobs (checksums are pure hex and do not count)
     while IFS= read -r idx; do
@@ -1047,17 +1081,18 @@ show_findings() {
             colour="$RED"
             [[ "$sev" == UNUSUAL ]] && colour="$YELLOW"
 
-            echo -e "\n  ${colour}${BOLD}[$sev] ${F_TITLE[i]}${RESET}"
-            fold -s -w 74 <<<"${F_WHY[i]}" | sed 's/^/    /'
+            echo
+            say "$colour$BOLD" "  [$sev] ${F_TITLE[i]}"
+            { clean "${F_WHY[i]}"; echo; } | fold -s -w 74 | sed 's/^/    /'
             n=0
             shown=0
             while IFS= read -r line; do
                 n=$(( n + 1 ))
                 if [[ "$line" == "… "* ]] || (( n <= 30 )); then
-                    echo -e "      ${colour}>${RESET} $line"
+                    printf '      %b>%b %s\n' "$colour" "$RESET" "$line"
                     shown=$(( shown + 1 ))
                 fi
-            done <<<"${F_EVID[i]}"
+            done < <(clean "${F_EVID[i]}"; echo)
             (( n > shown )) && echo "      … and $(( n - shown )) more (press d for the full diff)"
         done
     done
@@ -1067,7 +1102,7 @@ show_findings() {
 show_notes() {
     local note
     for note in "${NOTES[@]}"; do
-        echo "  Note: $note"
+        printf '  Note: %s\n' "$(clean "$note")"
     done
     return 0
 }
@@ -1100,7 +1135,7 @@ review_changes() {
     scan_changes "$dir" "$pkg" "$base" "$target" "$is_new"
 
     if (( ${#F_TITLE[@]} == 0 )); then
-        echo -e "${GREEN}Malware check: $what, nothing suspicious${RESET}"
+        say "$GREEN" "Malware check: $what, nothing suspicious"
         show_notes
         mark_reviewed "$dir" "$target" "$pkg"
         return 0
@@ -1110,7 +1145,8 @@ review_changes() {
         [[ "${F_SEV[i]}" == SUSPICIOUS ]] && nsus=$(( nsus + 1 ))
     done
 
-    echo -e "\n${RED}${BOLD}Malware check for $pkg ($what): ${#F_TITLE[@]} thing(s) need your attention${RESET}"
+    echo
+    say "$RED$BOLD" "Malware check for $pkg ($what): ${#F_TITLE[@]} thing(s) need your attention"
     show_findings
     echo
     show_notes
@@ -1120,7 +1156,8 @@ review_changes() {
     fi
 
     while true; do
-        printf '\n%b' "${BOLD}Build and install $pkg anyway?${RESET} [y] yes   [n] no, skip it (default)   [d] show the full diff: "
+        printf '\n%b%s%b [y] yes   [n] no, skip it (default)   [d] show the full diff: ' \
+            "$BOLD" "$(clean "Build and install $pkg anyway?")" "$RESET"
         if ! IFS= read -r reply 2>/dev/null </dev/tty; then
             echo
             echo "No terminal to ask on, so $pkg is not approved."
@@ -1132,7 +1169,7 @@ review_changes() {
                 return 0
                 ;;
             d|D)
-                git -C "$dir" diff "$base" "$target" || true
+                show_diff "$dir" "$base" "$target"
                 ;;
             *)
                 echo "Skipping $pkg. It stays at the installed version and you will be asked again next run."
@@ -1140,6 +1177,36 @@ review_changes() {
                 ;;
         esac
     done
+}
+
+# ---------------------------------------------------------------------
+# The full diff, for reading: cleaned like everything else that comes from
+# the package, then coloured here (git's own colours are off, so that every
+# escape sequence on the screen is one this program wrote).
+# ---------------------------------------------------------------------
+show_diff() {
+    local dir="$1" base="$2" target="$3" red green bold reset
+
+    # The colour variables hold backslash escapes; awk gets the real bytes
+    printf -v red '%b' "$RED"
+    printf -v green '%b' "$GREEN"
+    printf -v bold '%b' "$BOLD"
+    printf -v reset '%b' "$RESET"
+
+    git -C "$dir" --no-pager diff --no-color --no-ext-diff --no-textconv "$base" "$target" |
+    clean_filter |
+    C_RED="$red" C_GREEN="$green" C_BOLD="$bold" C_RESET="$reset" awk '
+        BEGIN { red = ENVIRON["C_RED"]; green = ENVIRON["C_GREEN"]; bold = ENVIRON["C_BOLD"]; reset = ENVIRON["C_RESET"] }
+        /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename |old mode|new mode)/ { print bold $0 reset; next }
+        /^\+/ { print green $0 reset; next }
+        /^-/  { print red $0 reset; next }
+        { print }' |
+    if [[ -t 1 ]] && command -v less >/dev/null; then
+        LESS='' less -R -F -X
+    else
+        cat
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------
@@ -1152,7 +1219,7 @@ standing_warnings() {
     (( AUR_OK )) || return 0
 
     if [[ -z "${AUR_MAINT[$pkg]:-}" ]]; then
-        echo -e "${YELLOW}Warning: $pkg is no longer listed in the AUR (merged, renamed, or deleted by AUR staff)${RESET}"
+        say "$YELLOW" "Warning: $pkg is no longer listed in the AUR (merged, renamed, or deleted by AUR staff)"
         warnings+=("$pkg: no longer listed in the AUR, see https://aur.archlinux.org/packages/$pkg")
         return 0
     fi
@@ -1161,7 +1228,7 @@ standing_warnings() {
     if [[ -z "$stored" ]]; then
         echo "${AUR_MAINT[$pkg]}" > "$(maintainer_file "$dir")"
     elif [[ "$stored" != "${AUR_MAINT[$pkg]}" ]]; then
-        echo -e "${YELLOW}Warning: $pkg changed maintainer ($stored → ${AUR_MAINT[$pkg]}); its next update will need your approval${RESET}"
+        say "$YELLOW" "Warning: $pkg changed maintainer ($stored → ${AUR_MAINT[$pkg]}); its next update will need your approval"
         warnings+=("$pkg: maintainer changed from $stored to ${AUR_MAINT[$pkg]}")
     fi
     return 0
@@ -1179,7 +1246,7 @@ handle_missing_pkgbuild() {
     visible_items=$(find "$dir" -mindepth 1 -maxdepth 1 ! -name ".*" | wc -l)
 
     if (( visible_items > 0 )); then
-        echo -e "${RED}Directory has visible contents but no PKGBUILD — marking failed${RESET}"
+        say "$RED" "Directory has visible contents but no PKGBUILD — marking failed"
         failed+=("$pkg")
         return 0
     fi
@@ -1187,19 +1254,19 @@ handle_missing_pkgbuild() {
     if is_in "$pkg" "${created[@]}"; then
         echo "No checkout yet — getting $pkg from the AUR"
     else
-        echo -e "${RED}Directory has no visible contents — treating as empty${RESET}"
+        say "$RED" "Directory has no visible contents — treating as empty"
     fi
 
     # Remove hidden junk including .git
     find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 
     if git clone "https://aur.archlinux.org/${pkg}.git" "$dir" && [[ -f "$dir/PKGBUILD" ]]; then
-        echo -e "${GREEN}Clone successful${RESET}"
+        say "$GREEN" "Clone successful"
         # Never reviewed: the whole package goes through the malware check
         echo none > "$(reviewed_file "$dir")"
         handle_existing_pkgbuild "$dir" "$pkg"
     else
-        echo -e "${RED}Clone failed — package not found in AUR${RESET}"
+        say "$RED" "Clone failed — package not found in AUR"
         failed+=("$pkg")
     fi
     return 0
@@ -1288,7 +1355,7 @@ handle_existing_pkgbuild() {
     local head target reviewed base is_new=0 force=0 changed=0
 
     if ! head=$(git -C "$dir" rev-parse --verify --quiet 'HEAD^{commit}'); then
-        echo -e "${RED}Not a usable git checkout — marking failed${RESET}"
+        say "$RED" "Not a usable git checkout — marking failed"
         failed+=("$pkg")
         return 0
     fi
@@ -1304,7 +1371,7 @@ handle_existing_pkgbuild() {
 
     # Download updates without applying them yet
     if ! git -C "$dir" fetch --quiet; then
-        echo -e "${RED}git fetch failed — marking failed${RESET}"
+        say "$RED" "git fetch failed — marking failed"
         failed+=("$pkg")
         return 0
     fi
@@ -1343,20 +1410,20 @@ handle_existing_pkgbuild() {
             drop_makepkg_version_edit "$dir"
         fi
         if ! git -C "$dir" merge --ff-only --quiet "$target"; then
-            echo -e "${RED}Could not fast-forward to the new version (local changes?) — marking failed${RESET}"
+            say "$RED" "Could not fast-forward to the new version (local changes?) — marking failed"
             failed+=("$pkg")
             return 0
         fi
     fi
 
     if (( changed )); then
-        echo -e "${RED}PKGBUILD changed — rebuilding${RESET}"
+        say "$RED" "PKGBUILD changed — rebuilding"
         force=1
     elif (( FORCE )); then
-        echo -e "${RED}Rebuilding as asked (--force)${RESET}"
+        say "$RED" "Rebuilding as asked (--force)"
         force=1
     else
-        echo -e "${GREEN}Up to date${RESET}"
+        say "$GREEN" "Up to date"
     fi
     update_if_needed "$dir" "$pkg" "$force"
     return 0
@@ -1391,7 +1458,7 @@ fi
 fetch_aur_metadata
 
 for pkg in "${targets[@]}"; do
-    echo -e "\n==> Checking $pkg"
+    printf '\n==> Checking %s\n' "$(clean "$pkg")"
 
     if [[ ! -f "$pkg/PKGBUILD" ]]; then
         handle_missing_pkgbuild "$pkg" "$pkg"
@@ -1419,22 +1486,25 @@ echo -e "Update Summary"
 echo -e "=============================="
 
 if [[ ${#skipped[@]} -gt 0 ]]; then
-    echo -e "${GREEN}Up to date:${RESET}"
+    say "$GREEN" "Up to date:"
     printf "  %s\n" "${skipped[@]}"
 fi
 
 if [[ ${#updated[@]} -gt 0 ]]; then
-    echo -e "\n${RED}Updated:${RESET}"
+    echo
+    say "$RED" "Updated:"
     printf "  %s\n" "${updated[@]}"
 fi
 
 if [[ ${#declined[@]} -gt 0 ]]; then
-    echo -e "\n${YELLOW}Not approved after malware check (left as they were):${RESET}"
+    echo
+    say "$YELLOW" "Not approved after malware check (left as they were):"
     printf "  %s\n" "${declined[@]}"
 fi
 
 if [[ ${#warnings[@]} -gt 0 ]]; then
-    echo -e "\n${YELLOW}Warnings:${RESET}"
+    echo
+    say "$YELLOW" "Warnings:"
     printf "  %s\n" "${warnings[@]}"
 fi
 
@@ -1447,12 +1517,13 @@ if [[ -n "$POST_RUN_HOOK" ]]; then
     if [[ -x "$POST_RUN_HOOK" ]]; then
         "$POST_RUN_HOOK" || true
     else
-        echo -e "${YELLOW}POST_RUN_HOOK is set to $POST_RUN_HOOK, which is not a program that can be run${RESET}"
+        say "$YELLOW" "POST_RUN_HOOK is set to $POST_RUN_HOOK, which is not a program that can be run"
     fi
 fi
 
 if [[ ${#failed[@]} -gt 0 ]]; then
-    echo -e "\n${RED}Failed:${RESET}"
+    echo
+    say "$RED" "Failed:"
     printf "  %s\n" "${failed[@]}"
     exit 1
 fi
